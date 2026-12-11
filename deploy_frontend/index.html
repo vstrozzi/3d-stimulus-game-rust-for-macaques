@@ -841,11 +841,32 @@
 
   // Decide which flow to show from the authoritative server role. The cookie
   // is HttpOnly, so JS can't read it directly — ask /me.
-  fetch('/me').then(r => r.json()).then(({ role }) => {
+  // A player login also says which paradigm it runs. Paradigm 2 hands its
+  // trial file to the game the same way the admin "select trial" does
+  // (sessionStorage custom_trials_*); paradigm 1 clears any leftover so the
+  // game loads the default trials.jsonl.
+  let paradigm = 1;
+  fetch('/me').then(r => r.json()).then(async ({ role, paradigm: p, trials }) => {
+    if (role === 'player') {
+      paradigm = p === 2 ? 2 : 1;
+      if (paradigm === 2) {
+        const r = await fetch('./trials_config/trials/' + encodeURIComponent(trials), { cache: 'no-store' });
+        if (!r.ok) throw new Error('paradigm2');
+        sessionStorage.setItem('custom_trials_jsonl', await r.text());
+        sessionStorage.setItem('custom_trials_name', trials);
+      } else {
+        sessionStorage.removeItem('custom_trials_jsonl');
+        sessionStorage.removeItem('custom_trials_name');
+      }
+    }
     if (returnFromTutorial && showInstructions()) return;
     if (role === 'admin' || role === 'viewer') { adminFlow.hidden = false; setupAdmin(role === 'viewer'); }
     else { playerFlow.hidden = false; }
-  }).catch(() => { playerFlow.hidden = false; });
+  }).catch((e) => {
+    // Never let a paradigm-2 login fall through to paradigm 1.
+    if (e && e.message === 'paradigm2') { alert('Could not load paradigm 2. Reload the page.'); return; }
+    playerFlow.hidden = false;
+  });
 
   // Best-effort lock to landscape. Only works in fullscreen on Android
   // Chrome/Firefox; iOS Safari has no Orientation Lock API, so it rejects/throws
@@ -938,8 +959,25 @@
     playerFlow.hidden = false;
     return true;
   }
-  document.getElementById('name-continue').addEventListener('click', () => {
-    if (!sessionNameInput.value.trim()) { sessionNameInput.focus(); return; }
+  // Paradigm 1 only: a name that already has logs, or contains a first-study
+  // keyword (kjpp, vrsafe), is probably a returning participant who should be
+  // on paradigm 2, so ask before going on. The server answers only yes/no.
+  const P1_CONFIRM = {
+    en: 'The name "{name}" looks like a participant of the first study (it has already played, or contains a study code).\n\n'
+      + 'This login runs PARADIGM 1 (the first study). Returning participants must log in with the paradigm 2 password.\n\n'
+      + 'Is it correct to run paradigm 1 for this participant?',
+    de: 'Der Name "{name}" sieht nach einer Person aus der ersten Studie aus (hat schon gespielt oder enth\u00e4lt einen Studiencode).\n\n'
+      + 'Dieses Login startet PARADIGMA 1 (die erste Studie). Wiederkehrende Teilnehmende m\u00fcssen sich mit dem Passwort f\u00fcr Paradigma 2 anmelden.\n\n'
+      + 'Ist es richtig, Paradigma 1 f\u00fcr diese Person zu starten?',
+  };
+  document.getElementById('name-continue').addEventListener('click', async () => {
+    const name = sessionNameInput.value.trim();
+    if (!name) { sessionNameInput.focus(); return; }
+    if (paradigm === 1) {
+      let warn = false;
+      try { warn = !!(await (await fetch('/name_check?name=' + encodeURIComponent(name))).json()).warn; } catch (_) {}
+      if (warn && !confirm(P1_CONFIRM[lang === 'de' ? 'de' : 'en'].replace('{name}', name))) return;
+    }
     localStorage.setItem('session_name', sessionNameInput.value);
     openTutorial();
   });

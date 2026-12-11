@@ -1436,6 +1436,19 @@ explicitly excluded from static serving.
 - `role=admin` is additionally required for `/admin/*`. `GET /me` returns the
   role; `index.html` reads it to pick the player vs admin landing.
 - Login is rate-limited per IP (`LOGIN_MAX`/`LOGIN_WINDOW`).
+- **Paradigm 2 login** (optional): `PLAYER2_PW_HASH` + `PLAYER2_TRIALS` (a
+  file name in the trial library). It is a `player` cookie with
+  `paradigm: 2`; `/me` then returns `trials`, and `index.html` fetches that
+  file into `sessionStorage` `custom_trials_jsonl`/`custom_trials_name` (the
+  same hand-off as admin "select trial"), so `controller_main.js` is unchanged
+  and `session_info.paradigm` records the file. A paradigm-1 player page clears
+  those keys. Login is refused (503) if the file is missing, and a failed fetch
+  stops the page, so it never falls back to paradigm 1.
+- **Paradigm-1 name check**: on Continue, a paradigm-1 player page calls
+  `GET /name_check?name=` (yes/no only). It warns if the sanitized name already
+  exists as a participant folder under any `out/server_logs/<date>/`, or
+  contains a `P1_WARN_KEYWORDS` entry (default `kjpp,vrsafe`); the page then
+  asks (EN/DE `confirm`) whether running paradigm 1 is correct.
 
 ### Pages (`index.html`, role-rendered, plus `tutorial.html`)
 - **player**: name → required EN/DE video tutorial → instructions (black bg,

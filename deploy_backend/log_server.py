@@ -11,6 +11,11 @@ Passwords (hashed, in env) map to roles:
   - viewer → optional (VIEWER_PW_HASH): the admin landing, read-only. It can
              browse, download and plot data, but cannot delete data or upload,
              select, rename, delete or promote trials.
+  - player, paradigm 2 → optional (PLAYER2_PW_HASH): the player flow, but the
+             game loads PLAYER2_TRIALS (a file in the trial library) instead
+             of the default trials.jsonl. Paradigm-1 players get a confirm
+             prompt when their name looks like a returning participant
+             (see /name_check).
 
 Run (local dev — http://localhost is a secure context, no TLS needed):
     pip install fastapi uvicorn "passlib[argon2]" itsdangerous
@@ -52,6 +57,12 @@ SECRET_KEY = os.environ.get("SECRET_KEY", "")
 PLAYER_PW_HASH = os.environ.get("PLAYER_PW_HASH", "")
 ADMIN_PW_HASH = os.environ.get("ADMIN_PW_HASH", "")
 VIEWER_PW_HASH = os.environ.get("VIEWER_PW_HASH", "")  # optional read-only admin
+# Optional second player password that runs paradigm 2 (a library trial file).
+PLAYER2_PW_HASH = os.environ.get("PLAYER2_PW_HASH", "")
+PLAYER2_TRIALS = os.environ.get("PLAYER2_TRIALS", "").strip()
+# A paradigm-1 name containing one of these (case-insensitive) triggers the
+# "is paradigm 1 correct?" prompt, as does a name that already has logs.
+P1_WARN_KEYWORDS = [k.strip().lower() for k in os.environ.get("P1_WARN_KEYWORDS", "kjpp,vrsafe").split(",") if k.strip()]
 COOKIE_NAME = "auth"
 COOKIE_MAX_AGE = 24 * 3600  # seconds
 # Brute-force throttle: at most LOGIN_MAX attempts per IP per LOGIN_WINDOW s.
@@ -60,6 +71,8 @@ LOGIN_WINDOW = 300
 
 if not (SECRET_KEY and PLAYER_PW_HASH and ADMIN_PW_HASH):
     raise RuntimeError("Set SECRET_KEY, PLAYER_PW_HASH and ADMIN_PW_HASH env vars.")
+if PLAYER2_PW_HASH and not PLAYER2_TRIALS:
+    raise RuntimeError("PLAYER2_PW_HASH is set: also set PLAYER2_TRIALS (a file in the trial library).")
 
 os.makedirs(LOG_ROOT, exist_ok=True)
 _signer = URLSafeTimedSerializer(SECRET_KEY, salt=COOKIE_NAME)
@@ -77,16 +90,20 @@ analysis_store = AnalysisStore(LOG_ROOT, os.environ.get("ANALYSIS_TIMEZONE", "Eu
 
 
 # ── Auth helpers ────────────────────────────────────────────────────────────
-def _role(request: Request):
-    """Return the role in a valid cookie, or None."""
+def _cookie(request: Request):
+    """Return the data in a valid cookie, or {}."""
     tok = request.cookies.get(COOKIE_NAME)
     if not tok:
-        return None
+        return {}
     try:
-        data = _signer.loads(tok, max_age=COOKIE_MAX_AGE)
+        return _signer.loads(tok, max_age=COOKIE_MAX_AGE)
     except BadSignature:
-        return None
-    return data.get("role")
+        return {}
+
+
+def _role(request: Request):
+    """Return the role in a valid cookie, or None."""
+    return _cookie(request).get("role")
 
 
 def _admin_allowed(role, method, path):
@@ -134,8 +151,14 @@ def login(request: Request, password: str = Form(...)):
         raise HTTPException(429, "Too many attempts, wait a few minutes.")
     hits.append(now)
 
+    paradigm = 1
     if argon2.verify(password, PLAYER_PW_HASH):
         role, dest = "player", "/"
+    elif PLAYER2_PW_HASH and argon2.verify(password, PLAYER2_PW_HASH):
+        # Refuse rather than let the game fall back to paradigm 1.
+        if not os.path.isfile(_trial_path(PLAYER2_TRIALS)):
+            raise HTTPException(503, "Paradigm 2 trial file is missing on the server.")
+        role, dest, paradigm = "player", "/", 2
     elif argon2.verify(password, ADMIN_PW_HASH):
         role, dest = "admin", "/?admin=1"
     elif VIEWER_PW_HASH and argon2.verify(password, VIEWER_PW_HASH):
@@ -145,7 +168,7 @@ def login(request: Request, password: str = Form(...)):
 
     resp = RedirectResponse(dest, status_code=303)
     resp.set_cookie(
-        COOKIE_NAME, _signer.dumps({"role": role}),
+        COOKIE_NAME, _signer.dumps({"role": role, "paradigm": paradigm}),
         max_age=COOKIE_MAX_AGE, httponly=True, samesite="strict",
         secure=request.url.scheme == "https",
     )
@@ -154,7 +177,34 @@ def login(request: Request, password: str = Form(...)):
 
 @app.get("/me")
 def me(request: Request):
-    return {"role": _role(request)}
+    c = _cookie(request)
+    out = {"role": c.get("role"), "paradigm": c.get("paradigm", 1)}
+    if c.get("role") == "player" and c.get("paradigm") == 2:
+        out["trials"] = PLAYER2_TRIALS
+    return out
+
+
+def _clean_name(raw):
+    """Mirror of controller_main.js sanitizeSessionName: the log folder name."""
+    s = re.sub(r'[/\\:*?"<>|]+', "", str(raw or "").strip())
+    return re.sub(r"\s+", "_", s).strip()[:64]
+
+
+@app.get("/name_check")
+def name_check(name: str = ""):
+    """Tell a paradigm-1 player page whether to ask "is paradigm 1 correct?":
+    the name already has logs (any day), or contains a study keyword. Only a
+    yes/no goes back, never the list of names."""
+    n = _clean_name(name).lower()
+    if not n:
+        return {"warn": False}
+    if any(k in n for k in P1_WARN_KEYWORDS):
+        return {"warn": True}
+    for day in os.listdir(LOG_ROOT):
+        d = os.path.join(LOG_ROOT, day)
+        if os.path.isdir(d) and any(x.lower() == n for x in os.listdir(d)):
+            return {"warn": True}
+    return {"warn": False}
 
 
 # ── Logging ─────────────────────────────────────────────────────────────────
